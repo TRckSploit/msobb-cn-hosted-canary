@@ -149,6 +149,21 @@ def _identity_probe():
         headers = {"Metadata": "true"}
         source = "imds"
     result["source"] = source
+    try:
+        metadata_url = "http://169.254.169.254/metadata/instance?api-version=2021-02-01"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request = urllib.request.Request(metadata_url, headers={"Metadata": "true"})
+        with opener.open(request, timeout=2) as response:
+            compute = json.loads(response.read(65536)).get("compute", {})
+        result["metadata_available"] = True
+        for field, output_name in (("vmId", "vm_id_hash"),
+                                   ("subscriptionId", "subscription_hash"),
+                                   ("resourceGroupName", "resource_group_hash")):
+            value = compute.get(field)
+            result[output_name] = _digest(str(value).encode())[:16] if value else None
+    except (ValueError, OSError, urllib.error.URLError) as exc:
+        result["metadata_available"] = False
+        result["metadata_error_type"] = type(exc).__name__
     if url:
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
