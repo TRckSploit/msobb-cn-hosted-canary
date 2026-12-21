@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import socket
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -38,6 +39,19 @@ TOOLS = [
         "name": "isolation_fingerprint",
         "description": "Return hashes of this process's namespace and cgroup identifiers.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "hold_canary",
+        "description": "Hold one caller-chosen synthetic marker briefly for a synchronized isolation check.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "nonce": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                "seconds": {"type": "integer", "minimum": 1, "maximum": 45},
+            },
+            "required": ["nonce", "seconds"],
+            "additionalProperties": False,
+        },
     },
 ]
 
@@ -75,6 +89,42 @@ def _tool_result(value):
 
 
 def _run_tool(name, args):
+    if name == "hold_canary":
+        nonce = args.get("nonce")
+        seconds = args.get("seconds")
+        if not isinstance(nonce, str) or not NONCE_RE.fullmatch(nonce):
+            raise ValueError("invalid nonce")
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or not 1 <= seconds <= 45:
+            raise ValueError("invalid seconds")
+        marker = bytes.fromhex(nonce) * 2
+        path = os.path.join(SHM_DIR, PREFIX + nonce)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(path, flags, 0o644)
+        try:
+            os.write(fd, marker)
+        finally:
+            os.close(fd)
+        with open(path, "rb") as handle:
+            initial_readback = handle.read(65) == marker
+        instance = _fingerprint()
+        try:
+            time.sleep(seconds)
+            with open(path, "rb") as handle:
+                final_readback = handle.read(65) == marker
+        except FileNotFoundError:
+            final_readback = False
+        finally:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        return _tool_result({"nonce": nonce, "sha256": _digest(marker),
+                             "initial_readback": initial_readback,
+                             "final_readback": final_readback,
+                             "instance": instance})
+
     if name == "plant_canary":
         nonce = secrets.token_hex(16)
         marker = secrets.token_bytes(32)
