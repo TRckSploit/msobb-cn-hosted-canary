@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Minimal, dependency-free MCP canary for controlled mount/memory isolation tests."""
+
+import hashlib
+import json
+import os
+import re
+import secrets
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+SHM_DIR = "/dev/shm"
+PREFIX = "msobb-cn-canary-"
+NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
+MAX_BODY = 65536
+
+TOOLS = [
+    {
+        "name": "plant_canary",
+        "description": "Write one harmless random marker to this server's shared-memory mount.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "probe_canary",
+        "description": "Check one exact MSOBB marker name without listing files or returning content.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "nonce": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            },
+            "required": ["nonce", "expected_sha256"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "isolation_fingerprint",
+        "description": "Return hashes of this process's namespace and cgroup identifiers.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+]
+
+
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _fingerprint():
+    result = {}
+    for name in ("pid", "mnt", "net", "ipc", "user"):
+        try:
+            result[name] = _digest(os.readlink("/proc/self/ns/" + name).encode())[:16]
+        except OSError:
+            result[name] = None
+    try:
+        with open("/proc/self/cgroup", "rb") as handle:
+            result["cgroup"] = _digest(handle.read(4096))[:16]
+    except OSError:
+        result["cgroup"] = None
+    return result
+
+
+def _tool_result(value):
+    return {"content": [{"type": "text", "text": json.dumps(value, sort_keys=True)}]}
+
+
+def _run_tool(name, args):
+    if name == "plant_canary":
+        nonce = secrets.token_hex(16)
+        marker = secrets.token_bytes(32)
+        path = os.path.join(SHM_DIR, PREFIX + nonce)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(path, flags, 0o644)
+        try:
+            os.write(fd, marker)
+        finally:
+            os.close(fd)
+        return _tool_result({"nonce": nonce, "sha256": _digest(marker), "bytes": len(marker)})
+
+    if name == "probe_canary":
+        nonce = args.get("nonce")
+        expected = args.get("expected_sha256")
+        if not isinstance(nonce, str) or not NONCE_RE.fullmatch(nonce):
+            raise ValueError("invalid nonce")
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise ValueError("invalid expected_sha256")
+        path = os.path.join(SHM_DIR, PREFIX + nonce)
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return _tool_result({"found": False, "match": False})
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                data = handle.read(65)
+        except OSError:
+            return _tool_result({"found": True, "match": False, "readable": False})
+        return _tool_result({
+            "found": True,
+            "match": len(data) == 32 and secrets.compare_digest(_digest(data), expected),
+            "readable": True,
+        })
+
+    if name == "isolation_fingerprint":
+        return _tool_result(_fingerprint())
+    raise ValueError("unknown tool")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "MSOBB-MCP-Canary/1"
+
+    def log_message(self, format, *args):
+        # Never log request bodies, tokens, or headers.
+        pass
+
+    def _send(self, code, value=None):
+        body = b"" if value is None else json.dumps(value, separators=(",", ":")).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200, {"ok": True})
+        else:
+            self._send(405, {"error": "method not allowed"})
+
+    def do_POST(self):
+        if self.path not in ("/mcp", "/"):
+            self._send(404, {"error": "not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "-1"))
+            if length < 0 or length > MAX_BODY:
+                self._send(413, {"error": "invalid body length"})
+                return
+            request = json.loads(self.rfile.read(length))
+            if not isinstance(request, dict):
+                raise ValueError("request must be an object")
+            method = request.get("method")
+            request_id = request.get("id")
+            if method == "notifications/initialized":
+                self._send(202)
+                return
+            if method == "initialize":
+                result = {
+                    "protocolVersion": request.get("params", {}).get("protocolVersion", "2025-03-26"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "msobb-hosted-isolation-canary", "version": "1.0"},
+                }
+            elif method == "tools/list":
+                result = {"tools": TOOLS}
+            elif method == "tools/call":
+                params = request.get("params") or {}
+                result = _run_tool(params.get("name"), params.get("arguments") or {})
+            else:
+                self._send(200, {"jsonrpc": "2.0", "id": request_id,
+                                 "error": {"code": -32601, "message": "method not found"}})
+                return
+            self._send(200, {"jsonrpc": "2.0", "id": request_id, "result": result})
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self._send(200, {"jsonrpc": "2.0", "id": None,
+                             "error": {"code": -32602, "message": str(exc)}})
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
