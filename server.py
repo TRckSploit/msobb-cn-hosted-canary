@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -57,6 +58,15 @@ def _fingerprint():
             result["cgroup"] = _digest(handle.read(4096))[:16]
     except OSError:
         result["cgroup"] = None
+    result["hostname"] = _digest(socket.gethostname().encode())[:16]
+    result["pid_number"] = os.getpid()
+    try:
+        shm = os.stat(SHM_DIR)
+        result["shm_device"] = shm.st_dev
+        result["shm_inode"] = shm.st_ino
+    except OSError:
+        result["shm_device"] = None
+        result["shm_inode"] = None
     return result
 
 
@@ -77,7 +87,11 @@ def _run_tool(name, args):
             os.write(fd, marker)
         finally:
             os.close(fd)
-        return _tool_result({"nonce": nonce, "sha256": _digest(marker), "bytes": len(marker)})
+        with open(path, "rb") as handle:
+            readback = handle.read(65)
+        return _tool_result({"nonce": nonce, "sha256": _digest(marker),
+                             "bytes": len(marker), "own_readback": readback == marker,
+                             "instance": _fingerprint()})
 
     if name == "probe_canary":
         nonce = args.get("nonce")
@@ -93,16 +107,19 @@ def _run_tool(name, args):
         try:
             fd = os.open(path, flags)
         except FileNotFoundError:
-            return _tool_result({"found": False, "match": False})
+            return _tool_result({"found": False, "match": False,
+                                 "instance": _fingerprint()})
         try:
             with os.fdopen(fd, "rb") as handle:
                 data = handle.read(65)
         except OSError:
-            return _tool_result({"found": True, "match": False, "readable": False})
+            return _tool_result({"found": True, "match": False,
+                                 "readable": False, "instance": _fingerprint()})
         return _tool_result({
             "found": True,
             "match": len(data) == 32 and secrets.compare_digest(_digest(data), expected),
             "readable": True,
+            "instance": _fingerprint(),
         })
 
     if name == "isolation_fingerprint":
