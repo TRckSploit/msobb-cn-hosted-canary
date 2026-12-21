@@ -23,4 +23,6 @@ jobs:
         with:
           context: .
           push: true
-          tags: ghcr.io/trcksploit/msobb-cn-hosted-canary:latest
+          tags: |
+            ghcr.io/trcksploit/msobb-cn-hosted-canary:latest
+            ghcr.io/trcksploit/msobb-cn-hosted-canary:v2
