@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import socket
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -15,6 +16,8 @@ SHM_DIR = "/dev/shm"
 PREFIX = "msobb-cn-canary-"
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
 MAX_BODY = 65536
+MEMORY_MARKERS = {}
+MEMORY_LOCK = threading.Lock()
 
 TOOLS = [
     {
@@ -50,6 +53,32 @@ TOOLS = [
                 "seconds": {"type": "integer", "minimum": 1, "maximum": 45},
             },
             "required": ["nonce", "seconds"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "hold_memory",
+        "description": "Hold one synthetic marker in this process's memory for a synchronized isolation check.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "nonce": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                "seconds": {"type": "integer", "minimum": 1, "maximum": 45},
+            },
+            "required": ["nonce", "seconds"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "probe_memory",
+        "description": "Check one exact synthetic memory marker without listing or returning contents.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "nonce": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            },
+            "required": ["nonce", "expected_sha256"],
             "additionalProperties": False,
         },
     },
@@ -89,6 +118,46 @@ def _tool_result(value):
 
 
 def _run_tool(name, args):
+    if name == "hold_memory":
+        nonce = args.get("nonce")
+        seconds = args.get("seconds")
+        if not isinstance(nonce, str) or not NONCE_RE.fullmatch(nonce):
+            raise ValueError("invalid nonce")
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or not 1 <= seconds <= 45:
+            raise ValueError("invalid seconds")
+        marker = bytes.fromhex(nonce) * 2
+        with MEMORY_LOCK:
+            if nonce in MEMORY_MARKERS:
+                raise ValueError("marker already exists")
+            MEMORY_MARKERS[nonce] = marker
+            initial_readback = MEMORY_MARKERS[nonce] == marker
+        instance = _fingerprint()
+        try:
+            time.sleep(seconds)
+            with MEMORY_LOCK:
+                final_readback = MEMORY_MARKERS.get(nonce) == marker
+        finally:
+            with MEMORY_LOCK:
+                MEMORY_MARKERS.pop(nonce, None)
+        return _tool_result({"nonce": nonce, "sha256": _digest(marker),
+                             "initial_readback": initial_readback,
+                             "final_readback": final_readback,
+                             "instance": instance})
+
+    if name == "probe_memory":
+        nonce = args.get("nonce")
+        expected = args.get("expected_sha256")
+        if not isinstance(nonce, str) or not NONCE_RE.fullmatch(nonce):
+            raise ValueError("invalid nonce")
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise ValueError("invalid expected_sha256")
+        with MEMORY_LOCK:
+            marker = MEMORY_MARKERS.get(nonce)
+        return _tool_result({"found": marker is not None,
+                             "match": marker is not None and
+                             secrets.compare_digest(_digest(marker), expected),
+                             "instance": _fingerprint()})
+
     if name == "hold_canary":
         nonce = args.get("nonce")
         seconds = args.get("seconds")
