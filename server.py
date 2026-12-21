@@ -2,6 +2,7 @@
 """Minimal, dependency-free MCP canary for controlled mount/memory isolation tests."""
 
 import hashlib
+import base64
 import json
 import os
 import re
@@ -9,6 +10,9 @@ import secrets
 import socket
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -82,6 +86,11 @@ TOOLS = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "identity_probe",
+        "description": "Return nonsecret managed-identity tenant and instance fingerprints for this hosted server.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
 ]
 
 
@@ -117,7 +126,50 @@ def _tool_result(value):
     return {"content": [{"type": "text", "text": json.dumps(value, sort_keys=True)}]}
 
 
+def _identity_probe():
+    result = {"identity_endpoint_present": bool(os.environ.get("IDENTITY_ENDPOINT")),
+              "identity_header_present": bool(os.environ.get("IDENTITY_HEADER")),
+              "msi_endpoint_present": bool(os.environ.get("MSI_ENDPOINT")),
+              "federated_token_file_present": bool(os.environ.get("AZURE_FEDERATED_TOKEN_FILE"))}
+    endpoint = os.environ.get("IDENTITY_ENDPOINT")
+    if endpoint and os.environ.get("IDENTITY_HEADER"):
+        parsed = urllib.parse.urlsplit(endpoint)
+        if parsed.scheme in ("http", "https") and parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+            query = urllib.parse.urlencode({"api-version": "2019-08-01",
+                                            "resource": "https://management.azure.com/"})
+            url = endpoint + ("&" if parsed.query else "?") + query
+            headers = {"X-IDENTITY-HEADER": os.environ["IDENTITY_HEADER"]}
+            source = "app_service"
+        else:
+            url = None
+            headers = {}
+            source = "app_service_unsupported_endpoint"
+    else:
+        url = "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fmanagement.azure.com%2F"
+        headers = {"Metadata": "true"}
+        source = "imds"
+    result["source"] = source
+    if url:
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(urllib.request.Request(url, headers=headers), timeout=2) as response:
+                token = json.loads(response.read(65536)).get("access_token", "")
+            payload = token.split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+            result["token_available"] = True
+            result["tenant_id"] = claims.get("tid")
+            result["audience"] = claims.get("aud")
+            result["principal_hash"] = _digest(str(claims.get("oid", "")).encode())[:16]
+            result["resource_hash"] = _digest(str(claims.get("xms_mirid", "")).encode())[:16]
+        except (ValueError, KeyError, IndexError, OSError, urllib.error.URLError) as exc:
+            result["token_available"] = False
+            result["error_type"] = type(exc).__name__
+    return result
+
+
 def _run_tool(name, args):
+    if name == "identity_probe":
+        return _tool_result(_identity_probe())
     if name == "hold_memory":
         nonce = args.get("nonce")
         seconds = args.get("seconds")
