@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import socket
+import stat
 import threading
 import time
 import urllib.error
@@ -89,6 +90,11 @@ TOOLS = [
     {
         "name": "identity_probe",
         "description": "Return nonsecret managed-identity tenant and instance fingerprints for this hosted server.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "runtime_boundary_probe",
+        "description": "Report narrow, nonsecret container-boundary signals without opening host resources.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
 ]
@@ -182,9 +188,69 @@ def _identity_probe():
     return result
 
 
+def _runtime_boundary_probe():
+    result = {"effective_uid": os.geteuid(), "effective_gid": os.getegid()}
+    fields = {}
+    try:
+        with open("/proc/self/status", "r", encoding="ascii") as handle:
+            for line in handle:
+                name, _, value = line.partition(":")
+                if name in ("CapEff", "NoNewPrivs", "Seccomp", "NSpid"):
+                    fields[name] = value.strip()
+    except OSError:
+        pass
+    try:
+        caps = int(fields["CapEff"], 16)
+    except (KeyError, ValueError):
+        caps = None
+    result["cap_sys_admin"] = bool(caps & (1 << 21)) if caps is not None else None
+    result["cap_sys_ptrace"] = bool(caps & (1 << 19)) if caps is not None else None
+    for source, output in (("NoNewPrivs", "no_new_privileges"),
+                           ("Seccomp", "seccomp_mode")):
+        try:
+            result[output] = int(fields[source])
+        except (KeyError, ValueError):
+            result[output] = None
+    result["pid_namespace_depth"] = len(fields["NSpid"].split()) if "NSpid" in fields else None
+
+    sockets = {}
+    for path in ("/var/run/docker.sock", "/run/containerd/containerd.sock"):
+        try:
+            sockets[path] = stat.S_ISSOCK(os.stat(path).st_mode)
+        except OSError:
+            sockets[path] = False
+    result["host_control_socket_present"] = sockets
+
+    try:
+        own_root = os.stat("/")
+        pid_one_root = os.stat("/proc/1/root")
+        result["pid_one_root_matches_own_root"] = (
+            own_root.st_dev == pid_one_root.st_dev and
+            own_root.st_ino == pid_one_root.st_ino
+        )
+    except OSError:
+        result["pid_one_root_matches_own_root"] = None
+
+    mountpoints = set()
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.split(" - ", 1)[0].split()
+                if len(parts) > 4:
+                    mountpoints.add(parts[4])
+    except OSError:
+        pass
+    result["host_root_mount_candidate_present"] = any(
+        path in mountpoints for path in ("/host", "/hostfs", "/rootfs")
+    )
+    return result
+
+
 def _run_tool(name, args):
     if name == "identity_probe":
         return _tool_result(_identity_probe())
+    if name == "runtime_boundary_probe":
+        return _tool_result(_runtime_boundary_probe())
     if name == "hold_memory":
         nonce = args.get("nonce")
         seconds = args.get("seconds")
